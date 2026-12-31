@@ -126,7 +126,7 @@ async function restoreExistingSession(){
   if(!supabaseClient)throw new Error("Sign-in service could not initialise. Refresh this page to try again.");
   const {data,error}=await supabaseClient.auth.getSession();
   if(error)throw error;
-  if(data.session)await beginAdministratorSession(data.session,"");
+  if(data.session&&!data.session.user.is_anonymous)await beginAdministratorSession(data.session,"");
  }catch(error){
   el("resetStatus").textContent=error.message||"Could not restore your sign-in session.";
  }finally{

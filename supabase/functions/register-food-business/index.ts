@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient, type User } from "https://esm.sh/@supabase/supabase-js@2";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -15,10 +15,6 @@ const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const admin = createClient(supabaseUrl, serviceKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
-const auth = createClient(supabaseUrl, anonKey, {
-  auth: { persistSession: false, autoRefreshToken: false },
-});
-
 const provinces = new Set([
   "Eastern Cape", "Free State", "Gauteng", "KwaZulu-Natal", "Limpopo",
   "Mpumalanga", "Northern Cape", "North West", "Western Cape",
@@ -83,13 +79,37 @@ Deno.serve(async (req: Request) => {
       return reply(200, { message: "Thank you. Your application is being reviewed." });
     }
 
+    const auth = createClient(supabaseUrl, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const authorization = req.headers.get("authorization");
+    let owner: User | null = null;
+    if (authorization) {
+      const token = authorization.match(/^Bearer\s+(\S+)$/i)?.[1];
+      if (!token) {
+        return reply(401, { error: "Please sign in again before submitting your application.", requiresSignIn: true });
+      }
+      const { data, error } = await auth.auth.getUser(token);
+      if (error || !data.user) {
+        return reply(401, { error: "Please sign in again before submitting your application.", requiresSignIn: true });
+      }
+      if (data.user.is_anonymous || !data.user.email || !data.user.email_confirmed_at) {
+        return reply(403, { error: "Confirm your owner email address and sign in before submitting your application.", requiresSignIn: true });
+      }
+      owner = data.user;
+    }
+
     const ownerName = text(body.ownerName, 120);
     const ownerPhone = saPhone(body.ownerPhone);
-    const email = text(body.email, 254).toLowerCase();
+    const suppliedEmail = text(body.email, 254).toLowerCase();
+    const email = owner?.email?.toLowerCase() || suppliedEmail;
+    if (owner && suppliedEmail !== email) {
+      return reply(400, { error: "Use the email address of the account you signed in with." });
+    }
     const password = typeof body.password === "string" ? body.password : "";
     const businessName = text(body.businessName, 120);
     const businessType = text(body.businessType, 40);
-    const area = text(body.area, 100);
+    const area = typeof body.area === "string" ? body.area.trim() : "";
     const province = text(body.province, 40);
     const category = text(body.category, 60);
     const whatsapp = saPhone(body.whatsapp);
@@ -98,8 +118,10 @@ Deno.serve(async (req: Request) => {
 
     if (
       ownerName.length < 2 || !ownerPhone || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-      !strongPassword(password) || password.length > 128 || businessName.length < 2 || !businessTypes.has(businessType) ||
-      area.length < 2 || !provinces.has(province) || category.length < 2 || !whatsapp || !menu || !location
+      (!owner && (!strongPassword(password) || password.length > 128)) ||
+      businessName.length < 2 || !businessTypes.has(businessType) ||
+      area.length < 2 || area.length > 80 || !provinces.has(province) ||
+      category.length < 2 || !whatsapp || !menu || !location
     ) {
       return reply(400, { error: "Please check the owner, business, menu and exact location details." });
     }
@@ -117,16 +139,33 @@ Deno.serve(async (req: Request) => {
       return reply(429, { error: "Please wait before submitting another application." });
     }
 
-    const { data: signup, error: signupError } = await auth.auth.signUp({
-      email,
-      password,
-      options: {
-        emailRedirectTo: "https://geelwolf8448-stack.github.io/takeaways/restaurant-portal.html",
-        data: { full_name: ownerName, phone: ownerPhone },
-      },
-    });
-    if (signupError || !signup.user || (Array.isArray(signup.user.identities) && signup.user.identities.length === 0)) {
-      return reply(409, { error: "This email already has an account. Use the Restaurant Portal sign-in or contact support." });
+    const creatingAccount = !owner;
+    if (!owner) {
+      const { data: signup, error: signupError } = await auth.auth.signUp({
+        email,
+        password,
+        options: {
+          emailRedirectTo: "https://geelwolf8448-stack.github.io/takeaways/restaurant-portal.html",
+          data: { full_name: ownerName, phone: ownerPhone },
+        },
+      });
+      if (
+        signupError?.code === "user_already_exists" || signupError?.code === "email_exists" ||
+        signup.user?.identities?.length === 0
+      ) {
+        return reply(409, {
+          error: "Sign in with this email in the Restaurant Portal, then return to this form and submit it again.",
+          requiresSignIn: true,
+        });
+      }
+      if (signupError?.status === 429) {
+        return reply(429, { error: "Please wait before requesting another owner confirmation email." });
+      }
+      if (signupError || !signup.user) {
+        console.error("Restaurant owner sign-up failed.", signupError?.code);
+        return reply(503, { error: "We could not create your owner account. Try again, or sign in if you already have an account." });
+      }
+      owner = signup.user;
     }
 
     const { error: applicationError } = await admin.from("partner_applications").insert({
@@ -138,22 +177,32 @@ Deno.serve(async (req: Request) => {
       menu,
       status: "pending",
       permission_confirmed: true,
-      owner_user_id: signup.user.id,
+      owner_user_id: owner.id,
       owner_name: ownerName,
       owner_phone: ownerPhone,
       owner_email: email,
-      owner_email_confirmed_at: signup.user.email_confirmed_at || null,
+      owner_email_confirmed_at: owner.email_confirmed_at || null,
       business_type: businessType,
       latitude: location.latitude,
       longitude: location.longitude,
     });
     if (applicationError) {
+      if (applicationError.code === "23505" && applicationError.message.includes("partner_applications_one_pending_business")) {
+        return reply(200, { message: "You already have an application for this business in this town. It is pending review." });
+      }
       console.error("Restaurant application insert failed.", applicationError.code);
-      return reply(503, { error: "Your owner account was created, but the application could not be saved. Contact support before trying again." });
+      return reply(503, {
+        error: creatingAccount
+          ? "Your owner account was created, but the application could not be saved. Confirm your email, sign in to the Restaurant Portal, then return and submit this form again."
+          : "Your application could not be saved. Your details are still on this form. Please try again.",
+        requiresSignIn: creatingAccount,
+      });
     }
 
     return reply(201, {
-      message: "Application received. Check your email and confirm your owner address. Your restaurant remains private until Takeaways Tonight verifies and approves it.",
+      message: owner.email_confirmed_at
+        ? "Application received using your verified owner account. Your restaurant remains private until Takeaways Tonight approves it."
+        : "Application received. Check your email and confirm your owner address. Your restaurant remains private until Takeaways Tonight verifies and approves it.",
     });
   } catch (error) {
     console.error("Restaurant application request failed.");

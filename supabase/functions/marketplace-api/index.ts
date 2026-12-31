@@ -10,6 +10,32 @@ const corsHeaders = {
 const reply = (status: number, body: Record<string, unknown>) =>
   new Response(JSON.stringify(body), { status, headers: corsHeaders });
 
+function normalizeMenuItem(entry: unknown) {
+  const legacy = Array.isArray(entry);
+  const item = entry && typeof entry === "object" && !legacy ? entry as Record<string, unknown> : {};
+  const rawPrice = legacy ? entry[1] : item.price;
+  const price = typeof rawPrice === "number" || (typeof rawPrice === "string" && rawPrice.trim())
+    ? Number(rawPrice) : NaN;
+  const priceCents = Math.round(price * 100);
+  return {
+    name: String((legacy ? entry[0] : item.name ?? item.title) ?? "").trim(),
+    category: String(item.category || "Menu").trim() || "Menu",
+    description: String(item.description || "").trim(),
+    priceCents,
+    validPrice: price >= 0 && Number.isSafeInteger(priceCents),
+  };
+}
+
+function orderItemLabel(menuItem: ReturnType<typeof normalizeMenuItem>, sameName: ReturnType<typeof normalizeMenuItem>[]) {
+  if (sameName.length < 2) return menuItem.name;
+  const needsDescription = sameName.some(entry =>
+    entry.category === menuItem.category && entry.description !== menuItem.description
+  );
+  const details = [menuItem.category === "Menu" ? "" : menuItem.category, needsDescription ? menuItem.description : ""]
+    .filter(Boolean);
+  return details.length ? `${menuItem.name} (${details.join(", ")})` : menuItem.name;
+}
+
 const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
 const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
 const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -188,14 +214,7 @@ Deno.serve(async (req: Request) => {
       }
 
       const menu = Array.isArray(restaurant.menu) ? restaurant.menu : [];
-      const normalizedMenu = menu.map((entry: unknown) => {
-        if (Array.isArray(entry) && entry.length >= 2) return { name: String(entry[0]), price: Number(entry[1]) };
-        if (entry && typeof entry === "object") {
-          const item = entry as Record<string, unknown>;
-          return { name: String(item.name ?? item.title ?? ""), price: Number(item.price) };
-        }
-        return { name: "", price: NaN };
-      });
+      const normalizedMenu = menu.map(normalizeMenuItem);
       const orderItems: Array<{ item_name: string; quantity: number; unit_price_cents: number }> = [];
       let subtotalCents = 0;
       for (const raw of items) {
@@ -204,17 +223,34 @@ Deno.serve(async (req: Request) => {
         if (!name || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
           return reply(400, { error: "One of the basket items is invalid." });
         }
-        const menuItem = normalizedMenu.find((entry: {name:string;price:number}) =>
-          entry.name === name && Number.isFinite(entry.price) && entry.price >= 0
-        );
-        if (!menuItem) return reply(400, { error: `"${name}" is no longer on this restaurant's menu. Refresh the menu.` });
-        const unitPriceCents = Math.round(menuItem.price * 100);
-        const suppliedPriceCents = Number(raw?.priceCents);
-        if (!Number.isInteger(suppliedPriceCents) || suppliedPriceCents !== unitPriceCents) {
-          return reply(409, { error: `The price for "${name}" has changed. Refresh the menu before submitting your order.` });
+        const sameName = normalizedMenu.filter(entry => entry.name === name && entry.validPrice);
+        const suppliedPriceCents = raw?.priceCents == null ? NaN : Number(raw.priceCents);
+        let menuItem: ReturnType<typeof normalizeMenuItem> | undefined;
+        if (raw.menuEntryIndex !== undefined) {
+          if (!Number.isInteger(raw.menuEntryIndex) || raw.menuEntryIndex < 0) {
+            return reply(400, { error: "One of the basket items is invalid." });
+          }
+          menuItem = normalizedMenu[raw.menuEntryIndex];
+          if (!menuItem?.validPrice || menuItem.name !== name || menuItem.category !== raw.category ||
+              menuItem.description !== raw.description) {
+            return reply(409, { error: `The menu entry for "${name}" has changed. Refresh the menu and replace the item in your basket.` });
+          }
+        } else {
+          if (!sameName.length) return reply(400, { error: `"${name}" is no longer on this restaurant's menu. Refresh the menu.` });
+          const samePrice = sameName.filter(entry => entry.priceCents === suppliedPriceCents);
+          menuItem = samePrice[0];
+          if (menuItem && samePrice.some(entry =>
+            entry.category !== menuItem?.category || entry.description !== menuItem?.description
+          )) {
+            return reply(409, { error: `More than one menu entry matches "${name}". Refresh the app and select it again.` });
+          }
         }
+        if (!menuItem || !Number.isSafeInteger(suppliedPriceCents) || suppliedPriceCents !== menuItem.priceCents) {
+          return reply(409, { error: `The price for "${name}" has changed. Refresh the menu and replace the item in your basket.` });
+        }
+        const unitPriceCents = menuItem.priceCents;
         subtotalCents += unitPriceCents * quantity;
-        orderItems.push({ item_name: name, quantity, unit_price_cents: unitPriceCents });
+        orderItems.push({ item_name: orderItemLabel(menuItem, sameName), quantity, unit_price_cents: unitPriceCents });
       }
       if (subtotalCents < 100 || subtotalCents > 2000000) return reply(400, { error: "The order total is outside the permitted range." });
 

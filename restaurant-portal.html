@@ -115,10 +115,13 @@ async function loadDashboard(){
  try{await renderRestaurants();}catch(renderError){const message=renderError?.message||String(renderError);$("restaurants").innerHTML='<div class="panel"><h2>Your restaurants</h2><div class="status">DISPLAY ERROR: '+esc(message)+'</div><p class="small">Your account access was found, but the restaurant card could not be drawn. Please send this exact message to support.</p></div>';$("status").textContent="Restaurant display error: "+message;return;}
  if(window.Capacitor?.isNativePlatform?.()&&window.TT_NATIVE_PUSH?.sync){await window.TT_NATIVE_PUSH.sync();}
 }
+function hasBusinessLocation({latitude,longitude}){
+ return Number.isFinite(latitude)&&Number.isFinite(longitude);
+}
 function renderOwnerDashboardGuide(){
  const root=$("ownerDashboardGuide");if(!root)return;
  if(!memberships.length){root.innerHTML='<h3>Your restaurant setup</h3><p>Sign in, then register your business or request access to the approved business you manage. Once access is approved, your menu, photos, specials and orders appear here.</p><div class="guide-steps"><div class="guide-step"><b>1. Get access</b>Register or request access.</div><div class="guide-step"><b>2. Build your listing</b>Add logo, location and menu.</div><div class="guide-step"><b>3. Start advertising</b>Publish specials when ready.</div></div>';return;}
- const completed=memberships.map(member=>{const r=member.restaurant||{},items=normaliseRestaurantMenu(r.menu),checks=[!!r.business_image_url,items.length>0,Array.isArray(r.accepted_payment_methods)&&r.accepted_payment_methods.length>0,Number.isFinite(Number(r.latitude))&&Number.isFinite(Number(r.longitude))];return {name:r.name||"Your restaurant",count:checks.filter(Boolean).length};});
+ const completed=memberships.map(member=>{const r=member.restaurant||{},items=normaliseRestaurantMenu(r.menu),checks=[!!r.business_image_url,items.length>0,Array.isArray(r.accepted_payment_methods)&&r.accepted_payment_methods.length>0,hasBusinessLocation(r)];return {name:r.name||"Your restaurant",count:checks.filter(Boolean).length};});
  root.innerHTML='<h3>Finish your public restaurant listing</h3><p>Work through these five steps. Your customers can only order when your logo, itemised menu and payment methods are in place.</p><div class="guide-steps">'+completed.map(entry=>'<div class="guide-step"><b>'+esc(entry.name)+'</b>'+entry.count+' of 4 listing essentials complete</div>').join("")+'<div class="guide-step"><b>1. Restaurant details</b>Business name, logo, map location and the business number you will monitor for WhatsApp, calls and texts.</div><div class="guide-step"><b>2. Customer menu</b>Categories, food photos, descriptions and prices.</div><div class="guide-step"><b>3. Payment choices</b>Select the methods you accept.</div><div class="guide-step"><b>4. Customer contact</b>Customers may use WhatsApp, call or send a normal text to your saved business number. The app order button prepares a WhatsApp order; confirm the order, final total and payment directly with the customer.</div><div class="guide-step"><b>5. Specials</b>Advertise an offer when you are ready.</div></div>';
 }
 function billingDate(value){const date=value?new Date(value):null;return date&&!Number.isNaN(date.getTime())?date.toLocaleString("en-ZA",{dateStyle:"medium",timeStyle:"short"}):"Not set";}
@@ -220,14 +223,38 @@ function refreshRestaurantMenuBuilder(id){const member=memberships.find(m=>m.res
 function updateRestaurantMenuItem(id,index,field,value){const member=memberships.find(m=>m.restaurant_id===id),allowed=["name","category","description","price"],item=member&&normaliseRestaurantMenu(member.restaurant.menu)[index];if(!member||!item||!allowed.includes(field))return;item[field]=field==="price"?String(value||"").replace(/[^0-9.]/g,"").slice(0,12):String(value||"").trim().slice(0,field==="description"?400:field==="category"?40:120);const items=normaliseRestaurantMenu(member.restaurant.menu);items[index]=item;member.restaurant.menu=items;menuBuilderStatus(id,"Change ready — select Save customer menu to publish it.");}
 function addRestaurantMenuItem(id){const member=memberships.find(m=>m.restaurant_id===id);if(!member)return;const items=normaliseRestaurantMenu(member.restaurant.menu);if(items.length>=50){menuBuilderStatus(id,"A menu can have up to 50 food items.");return;}items.push({name:"New food item",category:"Menu",description:"Describe this dish for customers.",price:"0.00",image_url:""});member.restaurant.menu=items;refreshRestaurantMenuBuilder(id);menuBuilderStatus(id,"New food item added. Complete it, then save your customer menu.");}
 function removeRestaurantMenuItem(id,index){const member=memberships.find(m=>m.restaurant_id===id);if(!member)return;const items=normaliseRestaurantMenu(member.restaurant.menu);items.splice(index,1);member.restaurant.menu=items;refreshRestaurantMenuBuilder(id);menuBuilderStatus(id,"Food item removed. Select Save customer menu to publish the change.");}
-async function uploadRestaurantMenuItemImage(id,index){const member=memberships.find(m=>m.restaurant_id===id),input=$("menuItemImage-"+id+"-"+index),file=input?.files?.[0];if(!member||!file)return;if(!["image/jpeg","image/png","image/webp"].includes(file.type)||file.size>5*1024*1024){menuBuilderStatus(id,"Choose a JPG, PNG or WEBP food photo no larger than 5 MB.");return;}menuBuilderStatus(id,"Uploading food photo…");try{const ext=(file.name.split(".").pop()||"jpg").toLowerCase().replace(/[^a-z0-9]/g,"");const path=id+"/menu-item-"+Date.now()+"."+ext;const {error:uploadError}=await sb.storage.from("restaurant-menu-items").upload(path,file,{contentType:file.type,upsert:false});if(uploadError)throw uploadError;const imageUrl=sb.storage.from("restaurant-menu-items").getPublicUrl(path).data.publicUrl;const items=normaliseRestaurantMenu(member.restaurant.menu);items[index].image_url=imageUrl;member.restaurant.menu=items;await saveRestaurantMenu(id);refreshRestaurantMenuBuilder(id);menuBuilderStatus(id,"Food photo uploaded and customer menu saved.");}catch(e){menuBuilderStatus(id,"Food photo upload failed: "+(e.message||"Please try again."));}}
+async function uploadRestaurantMenuItemImage(id,index){
+ const member=memberships.find(m=>m.restaurant_id===id);
+ const file=$("menuItemImage-"+id+"-"+index)?.files?.[0];
+ if(!member||!file)return;
+ if(!["image/jpeg","image/png","image/webp"].includes(file.type)||file.size>5*1024*1024){
+  menuBuilderStatus(id,"Choose a JPG, PNG or WEBP food photo no larger than 5 MB.");
+  return;
+ }
+ menuBuilderStatus(id,"Uploading food photo…");
+ try{
+  const ext=(file.name.split(".").pop()||"jpg").toLowerCase().replace(/[^a-z0-9]/g,"");
+  const path=id+"/menu-item-"+Date.now()+"."+ext;
+  const bucket=sb.storage.from("restaurant-menu-items");
+  const {error:uploadError}=await bucket.upload(path,file,{contentType:file.type,upsert:false});
+  if(uploadError)throw uploadError;
+  const items=normaliseRestaurantMenu(member.restaurant.menu);
+  if(!items[index])throw new Error("This food item was removed. Choose another item and try again.");
+  items[index].image_url=bucket.getPublicUrl(path).data.publicUrl;
+  member.restaurant.menu=items;
+  if(await saveRestaurantMenu(id)){
+   refreshRestaurantMenuBuilder(id);
+   menuBuilderStatus(id,"Food photo uploaded and customer menu saved.");
+  }
+ }catch(e){menuBuilderStatus(id,"Food photo upload failed: "+(e.message||"Please try again."));}
+}
 async function saveRestaurantMenu(id){
- const member=memberships.find(m=>m.restaurant_id===id);if(!member||!["owner","manager"].includes(member.member_role)){alert("Only restaurant owners and managers can update this menu.");return;}
+ const member=memberships.find(m=>m.restaurant_id===id);if(!member||!["owner","manager"].includes(member.member_role)){alert("Only restaurant owners and managers can update this menu.");return false;}
  const menu=normaliseRestaurantMenu(member.restaurant.menu).map(item=>({name:item.name,category:item.category||"Menu",description:item.description||"",price:Number(item.price),image_url:item.image_url||""}));
- if(!menu.length||menu.some(item=>item.name.length<1||!Number.isFinite(item.price)||item.price<0)){menuBuilderStatus(id,"Add a name and valid price for every food item before saving.");return;}
+ if(!menu.length||menu.some(item=>item.name.length<1||!Number.isFinite(item.price)||item.price<0)){menuBuilderStatus(id,"Add a name and valid price for every food item before saving.");return false;}
  const button=$("saveMenu-"+id);if(button){button.disabled=true;button.textContent="Saving menu…";}menuBuilderStatus(id,"Saving your customer menu…");
- try{const {error}=await sb.rpc("update_restaurant_menu",{p_restaurant_id:id,p_menu:menu});if(error)throw error;member.restaurant.menu=menu;const legacyStatus=$("menuSaveStatus-"+id);if(legacyStatus)legacyStatus.textContent="Menu saved and live on the public directory.";menuBuilderStatus(id,"Customer menu saved. Customers can now see these categories, photos, descriptions and prices.");renderOwnerDashboardGuide();}
- catch(e){const message="Could not save menu: "+(e.message||"Please try again.");const legacyStatus=$("menuSaveStatus-"+id);if(legacyStatus)legacyStatus.textContent=message;menuBuilderStatus(id,message);}
+ try{const {error}=await sb.rpc("update_restaurant_menu",{p_restaurant_id:id,p_menu:menu});if(error)throw error;member.restaurant.menu=menu;const legacyStatus=$("menuSaveStatus-"+id);if(legacyStatus)legacyStatus.textContent="Menu saved and live on the public directory.";menuBuilderStatus(id,"Customer menu saved. Customers can now see these categories, photos, descriptions and prices.");renderOwnerDashboardGuide();return true;}
+ catch(e){const message="Could not save menu: "+(e.message||"Please try again.");const legacyStatus=$("menuSaveStatus-"+id);if(legacyStatus)legacyStatus.textContent=message;menuBuilderStatus(id,message);return false;}
  finally{if(button){button.disabled=false;button.textContent="Save menu & publish changes";}}
 }
 function attachRestaurantMenuBuilders(){
@@ -270,7 +297,10 @@ async function updateBusinessLocation(id){
    const {error}=await sb.rpc("set_my_restaurant_location",{p_restaurant_id:id,p_latitude:pos.coords.latitude,p_longitude:pos.coords.longitude});
    if(error)throw error;
    const {data,error:readError}=await sb.from("restaurants").select("latitude,longitude").eq("id",id).single();
-   if(readError||!data||Math.abs(Number(data.latitude)-pos.coords.latitude)>0.000001||Math.abs(Number(data.longitude)-pos.coords.longitude)>0.000001)throw new Error(readError?.message||"The saved coordinates could not be verified.");
+   if(readError||!data||!hasBusinessLocation(data)||Math.abs(data.latitude-pos.coords.latitude)>0.000001||Math.abs(data.longitude-pos.coords.longitude)>0.000001)throw new Error(readError?.message||"The saved coordinates could not be verified.");
+   member.restaurant.latitude=data.latitude;
+   member.restaurant.longitude=data.longitude;
+   renderOwnerDashboardGuide();
    status.textContent="Business location saved and verified. Nearby customers can now find your business.";
   }catch(e){status.textContent="Location not saved: "+(e.message||"Please try again.");}
   finally{button.disabled=false;}
@@ -397,7 +427,7 @@ async function renderRestaurants(){
  root.innerHTML='<div class="panel"><h2>Your restaurants</h2><p class="small">Upload your business logo, complete itemised menu and WhatsApp details, then select the payment methods you accept. Customers only see complete listings that are ready to receive orders.</p><div class="grid">'+memberships.map(m=>{
  const r=m.restaurant,canEdit=["owner","manager"].includes(m.member_role);
  const businessNamePanel='<div class="panel"><h3>Business name</h3><p class="small">This is the name customers see in the public directory.</p><input id="businessName-'+esc(r.id)+'" maxlength="120" value="'+esc(r.name)+'" '+(canEdit?'':'disabled')+'><button id="saveBusinessName-'+esc(r.id)+'" onclick="saveBusinessName(\''+esc(r.id)+'\')" '+(canEdit?'':'disabled')+'>Save business name</button><div class="small" id="businessNameStatus-'+esc(r.id)+'"></div></div>';
- const locationPanel='<div class="panel"><h3>Business map location</h3><p class="small">Set the location customers should use to find your business. Allow location access while you are physically at the business.</p><button id="businessLocationButton-'+esc(r.id)+'" onclick="updateBusinessLocation(\''+esc(r.id)+'\')">📍 Save business location</button><div class="small" id="businessLocationStatus-'+esc(r.id)+'">'+(r.latitude&&r.longitude?'A map location is saved. You can update it here.':'No map location is currently saved.')+'</div></div>';
+ const locationPanel='<div class="panel"><h3>Business map location</h3><p class="small">Set the location customers should use to find your business. Allow location access while you are physically at the business.</p><button id="businessLocationButton-'+esc(r.id)+'" onclick="updateBusinessLocation(\''+esc(r.id)+'\')">📍 Save business location</button><div class="small" id="businessLocationStatus-'+esc(r.id)+'">'+(hasBusinessLocation(r)?'A map location is saved. You can update it here.':'No map location is currently saved.')+'</div></div>';
  const photoPanel='<div class="panel"><h3>Your business photo / logo</h3><p class="small">Upload a clear photo of your food, shop or business logo. JPG, PNG or WEBP · maximum 5 MB. This image appears on your public business listing. Your full menu is managed separately below.</p><div id="businessImagePreview-'+esc(r.id)+'">'+(r.business_image_url?'<img src="'+esc(r.business_image_url)+'" alt="Business photo" style="width:100%;max-width:260px;max-height:170px;object-fit:cover;border-radius:12px;border:1px solid #a97913">':'<p class="small">No business photo uploaded yet.</p>')+'</div>'+(canEdit?'<label>Choose business photo / logo</label><input id="businessImage-'+esc(r.id)+'" type="file" accept="image/jpeg,image/png,image/webp"><button id="uploadBusinessImage-'+esc(r.id)+'" onclick="uploadBusinessImage(\''+esc(r.id)+'\')">Upload business photo</button><div class="small" id="businessImageStatus-'+esc(r.id)+'"></div>':'')+'</div>';
  const orderingPanel='<div class="panel"><h3>Ordering system</h3><p class="small">Choose how your restaurant manages customer payments. Takeaways Tonight? never collects food-order payments.</p><select id="orderSystemOption-'+esc(r.id)+'" '+(canEdit?'':'disabled')+'><option value="option_1" '+((r.order_system_option||"option_1")==="option_1"?"selected":"")+'>Option 1 — Standard direct payment</option><option value="option_2" '+(r.order_system_option==="option_2"?"selected":"")+'>Option 2 — Restaurant confirms payment</option></select>'+(canEdit?'<button onclick="saveOrderSystemOption(\''+esc(r.id)+'\')">Save ordering option</button>':'')+'<div class="small" id="orderSystemOptionStatus-'+esc(r.id)+'"></div><p class="small"><b>Option 1:</b> Your restaurant handles payment directly; no payment-confirmation button is required in the portal.<br><b>Option 2:</b> Press PAYMENT RECEIVED only after cash/card is received or EFT reflects in your bank account. The system records the time and notifies the customer and Takeaways Tonight? admin.</p></div>';
  const paymentPanel='<div class="panel"><h3>Customer payment methods</h3><p class="small">Select every method your restaurant accepts. Customers will only see the methods enabled here.</p><div id="paymentMethods-'+esc(r.id)+'">'+paymentMethodSettings(r.accepted_payment_methods,canEdit)+'</div>'+(canEdit?'<button onclick="savePaymentMethods(\''+esc(r.id)+'\')">Save payment methods</button>':'')+'<div class="small" id="paymentMethodsStatus-'+esc(r.id)+'"></div><p class="small">Online card payments are not offered through Takeaways Tonight. Set only the direct methods your restaurant accepts.</p></div>';
@@ -489,7 +519,7 @@ async function signOut(){
 if(sb){
  sb.auth.onAuthStateChange((_event,nextSession)=>{
   const previousUser=session?.user?.id;
-  session=nextSession;
+  session=nextSession?.user?.is_anonymous?null:nextSession;
   if(!session){hideRestaurantDashboard();return;}
   if(previousUser===session.user.id)return;
   hideRestaurantDashboard();

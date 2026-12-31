@@ -1,4 +1,4 @@
-const CACHE_NAME = "takeaways-tonight-v88-recovery";
+const CACHE_NAME = "takeaways-tonight-v89";
 const APP_FILES = [
   "./",
   "./index.html",
@@ -35,7 +35,7 @@ self.addEventListener("install", event => {
 self.addEventListener("activate", event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))))
+      .then(keys => Promise.all(keys.filter(key => key.startsWith("takeaways-tonight-") && key !== CACHE_NAME).map(key => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });

@@ -1,4 +1,10 @@
 project_id = "xsrmtokfrqdyfbrqljsm"
 
+[auth]
+enable_anonymous_sign_ins = true
+
 [functions.marketplace-api]
 verify_jwt = true
+
+[functions.register-food-business]
+verify_jwt = false
